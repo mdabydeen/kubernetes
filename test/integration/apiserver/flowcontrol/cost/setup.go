@@ -21,10 +21,9 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
-	"time"
+	"sync/atomic"
 
-	"k8s.io/apimachinery/pkg/util/wait"
+	v1 "k8s.io/api/core/v1"
 	genericapiserver "k8s.io/apiserver/pkg/server"
 	"k8s.io/client-go/ktesting"
 	"k8s.io/client-go/tools/cache"
@@ -35,7 +34,7 @@ import (
 	netutils "k8s.io/utils/net"
 )
 
-func setupAPIServer(tCtx ktesting.TContext) (ktesting.TContext, http.Handler, cache.SharedIndexInformer) {
+func setupAPIServer(tCtx ktesting.TContext) (ktesting.TContext, http.Handler, *informerWaiter) {
 	tCtx.Helper()
 
 	var (
@@ -47,6 +46,9 @@ func setupAPIServer(tCtx ktesting.TContext) (ktesting.TContext, http.Handler, ca
 		ModifyServerRunOptions: func(opts *options.ServerRunOptions) {
 			opts.GenericServerRunOptions.AdvertiseAddress = netutils.ParseIPSloppy("10.0.1.1")
 			opts.Authorization.Modes = []string{"AlwaysAllow"}
+			// Prevent periodic 5m auto-compaction from expiring seeded ResourceVersions
+			// (LIST rv=Exact) or injecting mid-benchmark allocation/latency spikes.
+			opts.Etcd.StorageConfig.CompactionInterval = 0
 		},
 		ModifyServerConfig: func(cfg *controlplane.Config) {
 			generic := cfg.ControlPlane.Generic
@@ -69,22 +71,62 @@ func setupAPIServer(tCtx ktesting.TContext) (ktesting.TContext, http.Handler, ca
 	if !cache.WaitForCacheSync(tCtx.Done(), podInformer.HasSynced) {
 		tCtx.Fatalf("timed out waiting for pod informer cache sync")
 	}
+	informer := newInformerWaiter(tCtx, podInformer)
 	tCtx = tCtx.WithClients(nil, nil, client, nil)
-	return tCtx, handler, podInformer
+	return tCtx, handler, informer
 }
 
-func waitForResourceVersion(tCtx ktesting.TContext, informer cache.SharedIndexInformer, minRV string) {
-	tCtx.Helper()
-	target, err := strconv.ParseUint(minRV, 10, 64)
-	if err != nil {
-		tCtx.Fatalf("failed to parse resourceVersion %q: %v", minRV, err)
+type informerWaiter struct {
+	informer cache.SharedIndexInformer
+	events   atomic.Int64
+	notify   chan struct{}
+}
+
+func newInformerWaiter(tb testutils.TB, informer cache.SharedIndexInformer) *informerWaiter {
+	tb.Helper()
+	t := &informerWaiter{
+		informer: informer,
+		notify:   make(chan struct{}, 1),
 	}
-	err = wait.PollUntilContextTimeout(tCtx, 10*time.Millisecond, 10*time.Second, true, func(context.Context) (bool, error) {
-		rv, err := strconv.ParseUint(informer.LastSyncResourceVersion(), 10, 64)
-		return err == nil && rv >= target, nil
+	_, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    t.record,
+		UpdateFunc: func(_, newObj any) { t.record(newObj) },
+		DeleteFunc: t.record,
 	})
 	if err != nil {
-		tCtx.Fatalf("timed out waiting for pod informer resourceVersion >= %d (last=%q): %v", target, informer.LastSyncResourceVersion(), err)
+		tb.Fatalf("failed to register pod informer event handler: %v", err)
+	}
+	return t
+}
+
+func (t *informerWaiter) record(obj any) {
+	if d, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = d.Obj
+	}
+	if _, ok := obj.(*v1.Pod); ok {
+		t.events.Add(1)
+		select {
+		case t.notify <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (t *informerWaiter) resetEvents() {
+	t.events.Store(0)
+	select {
+	case <-t.notify:
+	default:
+	}
+}
+
+func (t *informerWaiter) wait(ctx context.Context, tb testutils.TB, target int64) {
+	for t.events.Load() < target {
+		select {
+		case <-t.notify:
+		case <-ctx.Done():
+			tb.Fatalf("context canceled waiting for informer events (%d/%d): %v", t.events.Load(), target, ctx.Err())
+		}
 	}
 }
 
@@ -92,13 +134,22 @@ func waitForResourceVersion(tCtx ktesting.TContext, informer cache.SharedIndexIn
 // captures kube-apiserver handler allocations instead of httptest.ResponseRecorder's
 // growing bytes.Buffer.
 type responseSink struct {
-	header       http.Header
-	code         int
-	bytesWritten int
+	header            http.Header
+	code              int
+	bytesWritten      int
+	writes            int
+	cancelAfterWrites int
+	cancelRequest     context.CancelFunc
+	errBody           []byte
 }
 
-func newResponseSink() *responseSink {
-	return &responseSink{header: make(http.Header), code: http.StatusOK}
+func newResponseSink(cancelAfterWrites int, cancelRequest context.CancelFunc) *responseSink {
+	return &responseSink{
+		header:            make(http.Header),
+		code:              http.StatusOK,
+		cancelAfterWrites: cancelAfterWrites,
+		cancelRequest:     cancelRequest,
+	}
 }
 
 func (s *responseSink) Header() http.Header { return s.header }
@@ -107,24 +158,30 @@ func (s *responseSink) WriteHeader(code int) { s.code = code }
 
 func (s *responseSink) Write(b []byte) (int, error) {
 	s.bytesWritten += len(b)
+	s.writes++
+	if s.code >= 300 {
+		s.errBody = append(s.errBody, b...)
+	}
 	return len(b), nil
 }
 
 // Flush and CloseNotify satisfy responsewriter.CloseNotifierFlusher so
 // apiserver's responsewriter.WrapForHTTP1Or2 preserves http.Flusher for WATCH.
-func (s *responseSink) Flush() {}
+func (s *responseSink) Flush() {
+	if s.code >= 300 || s.cancelRequest == nil {
+		return
+	}
+	if s.writes >= s.cancelAfterWrites {
+		s.cancelRequest()
+		s.cancelRequest = nil
+	}
+}
 
 func (s *responseSink) CloseNotify() <-chan bool { return nil }
 
-func runHTTP(tb testutils.TB, server http.Handler, method, path, contentType, accept string, body []byte) int {
+func runHTTP(ctx context.Context, tb testutils.TB, server http.Handler, method, path, contentType, accept string, body []byte, sink *responseSink) int {
 	tb.Helper()
-	var bodyReader *bytes.Reader
-	if body != nil {
-		bodyReader = bytes.NewReader(body)
-	} else {
-		bodyReader = bytes.NewReader(nil)
-	}
-	req := httptest.NewRequest(method, path, bodyReader).WithContext(context.Background())
+	req := httptest.NewRequest(method, path, bytes.NewReader(body)).WithContext(ctx)
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
@@ -132,10 +189,12 @@ func runHTTP(tb testutils.TB, server http.Handler, method, path, contentType, ac
 		req.Header.Set("Accept", accept)
 	}
 
-	sink := newResponseSink()
 	server.ServeHTTP(sink, req)
 	if sink.code < 200 || sink.code >= 300 {
-		tb.Fatalf("%s %s (%s) returned HTTP %d", method, path, accept, sink.code)
+		tb.Fatalf("%s %s (%s) returned HTTP %d: %s", method, path, accept, sink.code, sink.errBody)
+	}
+	if sink.cancelAfterWrites > 0 && sink.writes != sink.cancelAfterWrites {
+		tb.Fatalf("%s %s (%s) delivered %d writes, want %d", method, path, accept, sink.writes, sink.cancelAfterWrites)
 	}
 	return sink.bytesWritten
 }
